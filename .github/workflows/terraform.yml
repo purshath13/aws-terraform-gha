@@ -1,0 +1,170 @@
+name: "Terraform AWS CI/CD"
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  id-token: write # Required for AWS OIDC federation
+  contents: read  # Required to checkout code
+
+concurrency:
+  group: terraform-aws-infra
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-2
+
+jobs:
+  plan:
+    name: "Format, Validate & Plan"
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive
+
+      - name: Terraform Init
+        run: terraform init -input=false
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Terraform Plan
+        run: |
+          terraform plan -input=false -no-color -out=tfplan
+          terraform show -no-color tfplan > tfplan.txt
+
+      - name: Publish Plan Summary
+        run: |
+          echo "### Terraform Plan Preview" >> "$GITHUB_STEP_SUMMARY"
+          echo '```text' >> "$GITHUB_STEP_SUMMARY"
+          head -n 200 tfplan.txt >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Terraform Plan Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-plan
+          path: |
+            tfplan
+            tfplan.txt
+          retention-days: 5
+
+  apply:
+    name: "Approve, Apply & Validate"
+    needs: plan
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: production # Enforces manual approval configured in GitHub Settings
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: Download Terraform Plan Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: terraform-plan
+
+      - name: Terraform Init
+        run: terraform init -input=false
+
+      - name: Terraform Apply (Approved Plan)
+        run: terraform apply -input=false -auto-approve tfplan
+
+      - name: Display Terraform Outputs
+        id: tf_outputs
+        run: |
+          echo "=== Terraform Outputs ==="
+          terraform output
+
+          APP_URL=$(terraform output -raw application_url)
+          INSTANCE_ID=$(terraform output -raw ec2_instance_id)
+          EIP=$(terraform output -raw elastic_ip)
+          BUCKET=$(terraform output -raw s3_bucket_name)
+          VPC_ID=$(terraform output -raw vpc_id)
+          ROLE_NAME=$(terraform output -raw iam_role_name)
+          SG_ID=$(terraform output -raw security_group_id)
+
+          {
+            echo "url=$APP_URL"
+            echo "instance_id=$INSTANCE_ID"
+            echo "eip=$EIP"
+            echo "bucket=$BUCKET"
+            echo "vpc_id=$VPC_ID"
+            echo "role_name=$ROLE_NAME"
+            echo "sg_id=$SG_ID"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Deployed AWS Outputs"
+            echo "| Output | Value |"
+            echo "|---|---|"
+            echo "| Application URL | $APP_URL |"
+            echo "| Elastic IP | \`$EIP\` |"
+            echo "| EC2 Instance ID | \`$INSTANCE_ID\` |"
+            echo "| VPC ID | \`$VPC_ID\` |"
+            echo "| Security Group ID | \`$SG_ID\` |"
+            echo "| S3 Bucket | \`$BUCKET\` |"
+            echo "| IAM Role | \`$ROLE_NAME\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Validate Live Infrastructure & Web Server
+        env:
+          APP_URL: ${{ steps.tf_outputs.outputs.url }}
+          INSTANCE_ID: ${{ steps.tf_outputs.outputs.instance_id }}
+          BUCKET: ${{ steps.tf_outputs.outputs.bucket }}
+        run: |
+          echo "Checking EC2 instance state..."
+          aws ec2 describe-instances --instance-ids "$INSTANCE_ID" \
+            --query 'Reservations[0].Instances[0].State.Name' --output text
+
+          echo "Checking S3 versioning, encryption, and public access block..."
+          aws s3api get-bucket-versioning --bucket "$BUCKET"
+          aws s3api get-bucket-encryption --bucket "$BUCKET"
+          aws s3api get-public-access-block --bucket "$BUCKET"
+
+          echo "Polling web server at $APP_URL (User Data usually takes ~2-3 minutes)..."
+          for i in $(seq 1 16); do
+            BODY=$(curl -fsS --max-time 10 "$APP_URL" || true)
+            if echo "$BODY" | grep -q "Deployment Successful"; then
+              echo "SUCCESS: Landing page responded with HTTP 200 and expected content on attempt $i."
+              exit 0
+            fi
+            echo "Attempt $i/16: Web server not ready yet, waiting 15s..."
+            sleep 15
+          done
+
+          echo "ERROR: Web server at $APP_URL did not return the expected page in time."
+          exit 1

@@ -1,0 +1,29 @@
+# Local Terraform directories & caches
+**/.terraform/*
+.terraform.lock.hcl.bak
+
+# State files (stored remotely in S3, never in Git)
+*.tfstate
+*.tfstate.*
+*.tflock
+
+# Saved plan artifacts & crash logs
+tfplan
+tfplan.txt
+*.tfplan
+crash.log
+crash.*.log
+
+# Secret or local-only variable overrides & keys
+*.secret.tfvars
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+*.pem
+*.key
+.env
+
+# OS & editor files
+.DS_Store
+.vscode/
